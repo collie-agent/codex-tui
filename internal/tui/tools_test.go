@@ -329,6 +329,47 @@ func TestApplyPatchDetailsShowRawPatchLines(t *testing.T) {
 	}
 }
 
+func TestExecAndPatchStartNewGroupsForLaterCalls(t *testing.T) {
+	m, _ := toolModel(t,
+		toolFrame("tool_call", `{"call_id":"a","name":"read_file","arguments":{"path":"before.txt"}}`),
+		toolFrame("tool_call", `{"call_id":"e","name":"exec_command","arguments":{"cmd":"pwd"}}`),
+		toolFrame("tool_call", `{"call_id":"b","name":"read_file","arguments":{"path":"after.txt"}}`),
+		toolFrame("tool_call", `{"call_id":"p","name":"apply_patch","arguments":{"patch":"*** Begin Patch\n*** Add File: new.txt\n+hello\n*** End Patch"}}`),
+		toolFrame("tool_call", `{"call_id":"c","name":"read_file","arguments":{"path":"last.txt"}}`),
+	)
+	view := visible(m)
+	if strings.Count(view, "read_file") != 3 {
+		t.Fatalf("later reads merged across exec/apply_patch barriers:\n%s", view)
+	}
+	before := strings.Index(view, "read_file before.txt")
+	exec := strings.Index(view, "exec_command pwd")
+	after := strings.Index(view, "read_file after.txt")
+	patch := strings.Index(view, "apply_patch")
+	last := strings.Index(view, "read_file last.txt")
+	if before < 0 || exec <= before || after <= exec || patch <= after || last <= patch {
+		t.Fatalf("segment order lost:\n%s", view)
+	}
+}
+
+func TestReadPathDeduplicationStaysWithinGroupSegment(t *testing.T) {
+	m, _ := toolModel(t,
+		toolFrame("tool_call", `{"call_id":"a","name":"read_file","arguments":{"path":"same.txt"}}`),
+		toolFrame("tool_call", `{"call_id":"b","name":"read_file","arguments":{"path":"same.txt"}}`),
+		toolFrame("tool_call", `{"call_id":"e","name":"exec_command","arguments":{"cmd":"ls"}}`),
+		toolFrame("tool_call", `{"call_id":"c","name":"read_file","arguments":{"path":"same.txt"}}`),
+	)
+	view := visible(m)
+	if strings.Count(view, "read_file same.txt") != 2 {
+		t.Fatalf("dedup must not cross the exec barrier:\n%s", view)
+	}
+	first := strings.Index(view, "read_file same.txt")
+	exec := strings.Index(view, "exec_command ls")
+	second := strings.LastIndex(view, "read_file same.txt")
+	if first < 0 || exec <= first || second <= exec {
+		t.Fatalf("unexpected segment layout:\n%s", view)
+	}
+}
+
 func TestApplyPatchFollowsEarlierToolCalls(t *testing.T) {
 	m, _ := toolModel(t,
 		toolFrame("tool_call", `{"call_id":"r","name":"read_file","arguments":{"path":"source.go"}}`),

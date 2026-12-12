@@ -270,67 +270,75 @@ func (m Model) buildOutputLayout() []outputRow {
 			}
 			continue
 		}
-		// Ungrouped tools render one line per call; the rest stay grouped by name.
-		var ungrouped []*toolOutput
-		var patches []*toolOutput
-		var names []string
-		groups := make(map[string][]string)
-		readPaths := make(map[string]int)
+		// apply_patch and command calls act as group barriers: later ordinary
+		// tools start a fresh segment instead of merging into earlier groups.
+		type toolSegment struct {
+			calls   []*toolOutput
+			patches []*toolOutput
+		}
+		var segments []toolSegment
 		for _, tool := range region.calls {
-			// Keep patch blocks after command summaries and grouped tool calls.
+			if isCommandTool(tool.name) {
+				segments = append(segments, toolSegment{calls: []*toolOutput{tool}})
+				continue
+			}
+			if len(segments) == 0 || segments[len(segments)-1].patches != nil {
+				segments = append(segments, toolSegment{})
+			}
+			last := &segments[len(segments)-1]
 			if tool.name == "apply_patch" {
-				patches = append(patches, tool)
+				// Patch blocks follow their segment's grouped tool calls.
+				last.patches = append(last.patches, tool)
 				continue
 			}
-			if isCommandTool(tool.name) {
-				ungrouped = append(ungrouped, tool)
-				continue
-			}
-			if _, ok := groups[tool.name]; !ok {
-				names = append(names, tool.name)
-			}
-			summary := strings.ReplaceAll(callSummary(tool.name, tool.arguments), "\n", `\n`)
-			if tool.name == "read_file" {
-				var args map[string]json.RawMessage
-				var path string
-				if json.Unmarshal([]byte(tool.arguments), &args) == nil {
-					if json.Unmarshal(args["path"], &path) != nil {
-						_ = json.Unmarshal(args["file_path"], &path)
-					}
+			last.calls = append(last.calls, tool)
+		}
+		for _, segment := range segments {
+			// Grouping and read-path deduplication stay within one segment.
+			var names []string
+			groups := make(map[string][]string)
+			readPaths := make(map[string]int)
+			for _, tool := range segment.calls {
+				name := strings.ReplaceAll(tool.name, "\n", `\n`)
+				if isCommandTool(tool.name) {
+					summary := strings.ReplaceAll(callSummary(tool.name, tool.arguments), "\n", `\n`)
+					appendToolText(name+" "+summary+toolStatusLabel(tool.status), name, commandGreen)
+					continue
 				}
-				if path != "" {
-					if i, ok := readPaths[path]; ok {
-						status := toolStatusLabel(tool.status)
-						if status != "" && !strings.Contains(groups[tool.name][i], status) {
-							groups[tool.name][i] += status
+				if _, ok := groups[tool.name]; !ok {
+					names = append(names, tool.name)
+				}
+				summary := strings.ReplaceAll(callSummary(tool.name, tool.arguments), "\n", `\n`)
+				if tool.name == "read_file" {
+					var args map[string]json.RawMessage
+					var path string
+					if json.Unmarshal([]byte(tool.arguments), &args) == nil {
+						if json.Unmarshal(args["path"], &path) != nil {
+							_ = json.Unmarshal(args["file_path"], &path)
 						}
-						continue
 					}
-					readPaths[path] = len(groups[tool.name])
+					if path != "" {
+						if i, ok := readPaths[path]; ok {
+							status := toolStatusLabel(tool.status)
+							if status != "" && !strings.Contains(groups[tool.name][i], status) {
+								groups[tool.name][i] += status
+							}
+							continue
+						}
+						readPaths[path] = len(groups[tool.name])
+					}
 				}
+				summary += toolStatusLabel(tool.status)
+				groups[tool.name] = append(groups[tool.name], summary)
 			}
-			summary += toolStatusLabel(tool.status)
-
-			groups[tool.name] = append(groups[tool.name], summary)
-		}
-		for _, tool := range ungrouped {
-			name := strings.ReplaceAll(tool.name, "\n", `\n`)
-			color := actionBlue
-			if isCommandTool(tool.name) {
-				color = commandGreen
+			for _, name := range names {
+				label := strings.ReplaceAll(name, "\n", `\n`)
+				appendToolText(label+" "+strings.Join(groups[name], ", "), label, actionBlue)
 			}
-			summary := strings.ReplaceAll(callSummary(tool.name, tool.arguments), "\n", `\n`)
-			summary += toolStatusLabel(tool.status)
-			appendToolText(name+" "+summary, name, color)
-		}
-		for _, name := range names {
-			label := strings.ReplaceAll(name, "\n", `\n`)
-			color := actionBlue
-			appendToolText(label+" "+strings.Join(groups[name], ", "), label, color)
-		}
-		for _, tool := range patches {
-			appendToolText(tool.name+toolStatusLabel(tool.status), tool.name, actionBlue)
-			appendArguments(tool)
+			for _, tool := range segment.patches {
+				appendToolText(tool.name+toolStatusLabel(tool.status), tool.name, actionBlue)
+				appendArguments(tool)
+			}
 		}
 	}
 

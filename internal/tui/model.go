@@ -284,6 +284,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, copyToClipboard(m.selectedText())
 			}
 		case "enter":
+			// A visible command menu owns Enter: selecting runs the command
+			// instead of submitting the slash draft as a task.
+			if len(m.commandMatches()) > 0 {
+				return m.startNewConversation()
+			}
 			return m.submitTask()
 		case "ctrl+a", "ctrl+e", "ctrl+u", "ctrl+k", "up", "down":
 			m.input.navigate(key, m.wrappedInput())
@@ -446,6 +451,14 @@ func (m Model) contentRows() []string {
 			}
 		}
 		rows[inputStart+i] = row(text, true)
+	}
+	// The command menu sits directly above the first visible input row;
+	// window padding can leave blank rows between inputStart and the text.
+	if matches := m.commandMatches(); len(matches) > 0 {
+		if menuRow := inputStart + padding - 1; menuRow >= 0 {
+			command := matches[0]
+			rows[menuRow] = row(paint(command.name, commandGreen)+paint("  "+command.description, muted), false)
+		}
 	}
 	if statusHeight > 0 {
 		var parts []string
