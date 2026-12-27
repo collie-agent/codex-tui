@@ -7,7 +7,8 @@ BINARY ?= bin/codex-tui
 
 # Linker flags. Override on the command line to keep debug info:
 #   make build LDFLAGS=
-LDFLAGS ?= -s -w
+# Ignore native linker flags from the environment while allowing make overrides.
+LDFLAGS := -s -w
 
 # Reproducible path handling: drop local directory info from the binary.
 BUILDFLAGS ?= -trimpath
