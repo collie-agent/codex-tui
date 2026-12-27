@@ -11,6 +11,20 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
+// Most terminals paste directly. Only a forwarded Command+V needs pbpaste.
+func pasteFromClipboard() tea.Msg {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	content, err := exec.CommandContext(ctx, "pbpaste").Output()
+	if err != nil {
+		return nil
+	}
+	return tea.PasteMsg{Content: string(content)}
+}
+
 // Copy through the desktop clipboard as well as OSC 52: some terminals silently
 // discard OSC 52 writes. Run helpers in a command so the UI stays responsive.
 func copyToClipboard(text string) tea.Cmd {

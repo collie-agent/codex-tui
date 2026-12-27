@@ -164,3 +164,71 @@ func TestCopyPreservesContentSpaces(t *testing.T) {
 		}
 	}
 }
+
+func shiftClick(t *testing.T, model tea.Model, x, y int) tea.Model {
+	t.Helper()
+	model = edit(t, model, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft, Mod: tea.ModShift})
+	// Shift may be released before the mouse button.
+	return edit(t, model, tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+}
+
+func TestShiftClickExtendsMouseSelection(t *testing.T) {
+	base, _ := toolModel(t, toolFrame("answer_delta", `{"text":"AB中CD\nE👩‍💻F"}`))
+	const y = 2
+	anchor := [2]int{3, y} // B
+	model := drag(t, base, anchor, [2]int{4, y})
+	for _, step := range []struct {
+		x, y int
+		want string
+	}{
+		{7, y, "B中CD"},
+		{4, y + 1, "B中CD\nE👩‍💻"},
+		{5, y, "B中"},
+		{2, y, "AB"},
+	} {
+		model = shiftClick(t, model, step.x, step.y)
+		want := drag(t, base, anchor, [2]int{step.x, step.y})
+		if model.View().Content != want.View().Content {
+			t.Fatalf("Shift+click at (%d,%d) did not highlight %q", step.x, step.y, step.want)
+		}
+		model = copySelection(t, model, step.want)
+	}
+}
+
+func TestShiftClickRemembersAnchorUntilLayoutChanges(t *testing.T) {
+	model := resize(t, tui.New("/workspace"), 40, 10)
+	model = edit(t, model, tea.PasteMsg{Content: "ABCDE"})
+	y := model.View().Cursor.Y
+	model = drag(t, model, [2]int{6, y}, [2]int{4, y})
+	model = edit(t, model, tea.KeyPressMsg{Code: tea.KeyLeftShift, Mod: tea.ModShift})
+	model = copySelection(t, model, "ABC")
+	model = shiftClick(t, model, 6, y)
+	model = edit(t, model, tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	model = shiftClick(t, model, 8, y)
+	model = copySelection(t, model, "CDE")
+	model = resize(t, model, 35, 10)
+	model = shiftClick(t, model, 4, y)
+	model = edit(t, model, tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	model = shiftClick(t, model, 5, y)
+	copySelection(t, model, "AB")
+}
+
+func TestShiftClickOnToolOnlyExtendsSelection(t *testing.T) {
+	model, _ := toolModel(t,
+		toolFrame("answer_delta", `{"text":"answer"}`),
+		toolFrame("tool_call", `{"call_id":"a","name":"read_file","arguments":{"path":"a.txt"}}`),
+	)
+	before := visible(model)
+	model = drag(t, model, [2]int{2, 2}, [2]int{4, 2})
+	for y, row := range strings.Split(before, "\n") {
+		if i := strings.Index(row, "+ expand"); i >= 0 {
+			x := ansi.StringWidth(row[:i])
+			model = shiftClick(t, model, x, y)
+			if visible(model) != before {
+				t.Fatal("Shift+click expanded a tool while selecting")
+			}
+			return
+		}
+	}
+	t.Fatal("no tool toggle")
+}

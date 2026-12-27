@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -12,9 +13,19 @@ import (
 type lineInput struct {
 	text               string
 	caret              int // byte offset
+	anchor             int // fixed byte offset while Shift moves the caret
+	selecting          bool
 	goalColumn         int
 	vertical, atRowEnd bool
 	pendingKillEnd     int // suffix end plus one, or zero when there is no pending suffix
+}
+
+// Draft offsets survive soft wrapping, resizing and scrolling off screen.
+func (in lineInput) selection() (int, int) {
+	if !in.selecting {
+		return in.caret, in.caret
+	}
+	return min(in.anchor, in.caret), max(in.anchor, in.caret)
 }
 
 func (in lineInput) previous() int {
@@ -32,6 +43,37 @@ func (in lineInput) previous() int {
 func (in lineInput) next() int {
 	cluster, _ := ansi.FirstGraphemeCluster(in.text[in.caret:], ansi.GraphemeWidth)
 	return in.caret + len(cluster)
+}
+
+// Scan graphemes once in either case. Walking backwards with previous()
+// for each character would repeatedly rescan the entire prefix.
+func (in lineInput) wordBoundary(backward bool) int {
+	pos, limit := in.caret, len(in.text)
+	if backward {
+		pos, limit = 0, in.caret
+	}
+	start := 0
+	inWord := false
+	for pos < limit {
+		cluster, _ := ansi.FirstGraphemeCluster(in.text[pos:limit], ansi.GraphemeWidth)
+		r, _ := utf8.DecodeRuneInString(cluster)
+		word := r == '_' || unicode.IsLetter(r) || unicode.IsNumber(r)
+		if !word && inWord && !backward {
+			return pos
+		}
+		if !unicode.IsSpace(r) && (!inWord || !word) {
+			start = pos
+			if !word && !backward {
+				return pos + len(cluster)
+			}
+		}
+		inWord = word
+		pos += len(cluster)
+	}
+	if backward {
+		return start
+	}
+	return limit
 }
 
 func (in *lineInput) insert(text string) {
@@ -54,11 +96,27 @@ func (in *lineInput) insertDraft(text string) {
 	if text == "" {
 		return
 	}
+	start, end := in.selection()
+	in.replace(start, end, text)
+}
+
+func (in *lineInput) replace(start, end int, text string) {
+	in.pendingKillEnd = 0
+	in.selecting = false
 	in.vertical, in.atRowEnd = false, false
-	in.text = in.text[:in.caret] + text + in.text[in.caret:]
-	in.caret += len(text)
-	// Insertion can join adjacent graphemes (for example a combining mark).
+	in.text = in.text[:start] + text + in.text[end:]
+	in.caret = start + len(text)
+	// Editing can join adjacent graphemes (for example a combining mark).
 	in.alignCaret()
+}
+
+func (in *lineInput) deleteSelection() bool {
+	start, end := in.selection()
+	if start == end {
+		return false
+	}
+	in.replace(start, end, "")
+	return true
 }
 
 func (in *lineInput) alignCaret() {
@@ -68,18 +126,6 @@ func (in *lineInput) alignCaret() {
 		end += len(cluster)
 	}
 	in.caret = end
-}
-
-func (in *lineInput) backspace() {
-	start := in.previous()
-	in.text = in.text[:start] + in.text[in.caret:]
-	in.caret = start
-	in.alignCaret()
-}
-
-func (in *lineInput) delete() {
-	in.text = in.text[:in.caret] + in.text[in.next():]
-	in.alignCaret()
 }
 
 type inputRow struct{ start, end int }
@@ -164,58 +210,115 @@ func (m Model) wrappedInput() wrappedInput {
 
 func (in *lineInput) resetVertical() { in.vertical = false }
 
-func (in *lineInput) edit(key, text string) {
+func (in *lineInput) delete(key string) {
+	if in.deleteSelection() {
+		return
+	}
+	switch key {
+	case "backspace":
+		in.replace(in.previous(), in.caret, "")
+	case "delete":
+		in.replace(in.caret, in.next(), "")
+	case "alt+backspace":
+		in.replace(in.wordBoundary(true), in.caret, "")
+	case "alt+delete":
+		in.replace(in.caret, in.wordBoundary(false), "")
+	}
+}
+
+func (in *lineInput) selectAll() {
 	in.pendingKillEnd = 0
-	in.resetVertical()
+	in.vertical, in.atRowEnd = false, false
+	in.anchor, in.caret = 0, len(in.text)
+	in.selecting = in.caret != 0
+}
+
+func (in *lineInput) move(key string, extend bool, w wrappedInput) {
+	in.pendingKillEnd = 0
+	start, end := in.selection()
+	if extend && !in.selecting {
+		in.anchor = in.caret
+	}
+	if key != "up" && key != "down" {
+		in.vertical, in.atRowEnd = false, false
+	}
 	switch key {
 	case "left":
-		in.caret = in.previous()
+		if !extend && start < end {
+			in.caret = start
+		} else {
+			in.caret = in.previous()
+		}
 	case "right":
-		in.caret = in.next()
+		if !extend && start < end {
+			in.caret = end
+		} else {
+			in.caret = in.next()
+		}
+	case "alt+left", "alt+right":
+		in.caret = in.wordBoundary(key == "alt+left")
 	case "home":
 		in.caret = 0
 	case "end":
 		in.caret = len(in.text)
-	case "backspace":
-		in.backspace()
-	case "delete":
-		in.delete()
-	case "ctrl+j":
-		// Only an explicit line break bypasses paste normalization.
-		in.insertDraft("\n")
-		return
-	default:
-		in.insert(text)
-		return
+	case "ctrl+a":
+		in.caret = w.rows[w.caretRow].start
+	case "ctrl+e":
+		in.caret = w.rows[w.caretRow].end
+		in.atRowEnd = true
+	case "up", "down":
+		if !in.vertical {
+			in.goalColumn = w.column
+		}
+		in.vertical = true
+		target := w.caretRow + 1
+		if key == "up" {
+			target = w.caretRow - 1
+		}
+		if target < 0 || target >= len(w.rows) {
+			// Shift+Up/Down can still select the remaining partial row.
+			if extend {
+				in.caret = 0
+				if target >= len(w.rows) {
+					in.caret = len(in.text)
+				}
+				in.atRowEnd = false
+			}
+			break
+		}
+		row := w.rows[target]
+		in.caret = row.start
+		col := 0
+		for in.caret < row.end {
+			cluster, cells := ansi.FirstGraphemeCluster(in.text[in.caret:row.end], ansi.GraphemeWidth)
+			col += cells
+			if col > in.goalColumn {
+				break
+			}
+			in.caret += len(cluster)
+		}
+		in.atRowEnd = in.caret == row.end
 	}
-	in.atRowEnd = false
+	in.selecting = extend && in.anchor != in.caret
 }
 
-func (in *lineInput) navigate(key string, w wrappedInput) {
+func (in *lineInput) killLine(key string, w wrappedInput) {
+	if in.deleteSelection() {
+		return
+	}
 	row := w.rows[w.caretRow]
 	pendingKillEnd := in.pendingKillEnd - 1
 	in.pendingKillEnd = 0
 	switch key {
-	case "ctrl+a":
-		in.resetVertical()
-		in.caret = row.start
-		in.atRowEnd = false
-	case "ctrl+e":
-		in.resetVertical()
-		in.caret = row.end
-		in.atRowEnd = true
 	case "ctrl+u":
 		if row.start == in.caret {
 			return
 		}
 		// Keep the original suffix boundary for an immediate Ctrl+K.
 		// Reflow can pull unrelated text into the current row.
-		in.pendingKillEnd = row.end - (in.caret - row.start) + 1
-		in.text = in.text[:row.start] + in.text[in.caret:]
-		in.caret = row.start
-		in.alignCaret()
-		in.resetVertical()
-		in.atRowEnd = false
+		suffixEnd := row.end - (in.caret - row.start)
+		in.replace(row.start, in.caret, "")
+		in.pendingKillEnd = suffixEnd + 1
 	case "ctrl+k":
 		end := row.end
 		if pendingKillEnd >= 0 {
@@ -233,36 +336,11 @@ func (in *lineInput) navigate(key string, w wrappedInput) {
 		if in.caret == end {
 			return
 		}
-		in.text = in.text[:in.caret] + in.text[end:]
 		// An emptied row still owns its leading insertion point when
 		// the next row reflows into that position.
-		in.atRowEnd = in.caret != row.start
-		in.alignCaret()
-		in.resetVertical()
-	default:
-		if !in.vertical {
-			in.goalColumn = w.column
-		}
-		in.vertical = true
-		target := w.caretRow + 1
-		if key == "up" {
-			target = w.caretRow - 1
-		}
-		if target < 0 || target >= len(w.rows) {
-			return
-		}
-		row = w.rows[target]
-		in.caret = row.start
-		col := 0
-		for in.caret < row.end {
-			cluster, cells := ansi.FirstGraphemeCluster(in.text[in.caret:row.end], ansi.GraphemeWidth)
-			col += cells
-			if col > in.goalColumn {
-				break
-			}
-			in.caret += len(cluster)
-		}
-		in.atRowEnd = in.caret == row.end
+		atRowEnd := in.caret != row.start
+		in.replace(in.caret, end, "")
+		in.atRowEnd = atRowEnd
 	}
 }
 

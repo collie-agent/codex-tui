@@ -23,7 +23,7 @@ type visibleLayout struct {
 // Compare layout data only while a gesture exists; never render whole screens
 // merely to decide whether an incoming event invalidated their coordinates.
 func (m Model) selectionLayout() *visibleLayout {
-	if !m.selection.active() && !m.selection.dragging {
+	if !m.selection.anchored && !m.selection.active() && !m.selection.dragging {
 		return nil
 	}
 	state := &visibleLayout{}

@@ -27,3 +27,21 @@ func styleOutput(row outputRow, text string) string {
 	}
 	return prefix + rest
 }
+
+func (in lineInput) renderRow(prefix string, row inputRow) string {
+	style := lipgloss.NewStyle().Background(lipgloss.Color(inputBackground)).Foreground(lipgloss.Color(foreground))
+	start, end := in.selection()
+	// An explicit newline owns the spare cell after the last glyph. Soft
+	// wraps have no corresponding character in the draft.
+	newline := start <= row.end && row.end < end && in.text[row.end] == '\n'
+	start, end = max(start, row.start), min(end, row.end)
+	if start >= end && !newline {
+		return style.Render(prefix + in.text[row.start:row.end])
+	}
+	selected := in.text[start:end]
+	if newline {
+		selected += " "
+	}
+	return style.Render(prefix+in.text[row.start:start]) +
+		selectionStyle.Render(selected) + style.Render(in.text[end:row.end])
+}

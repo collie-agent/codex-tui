@@ -124,7 +124,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case tea.KeyPressMsg:
 			// Reuse all reading gestures, but never create or interrupt a task here.
-			switch input.String() {
+			switch keyBinding(input) {
 			case "pgup", "pgdown", "ctrl+c", "ctrl+d":
 			case "esc":
 				m.followOutput()
@@ -207,6 +207,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case tea.MouseClickMsg:
 		if msg.Button == tea.MouseLeft && m.width > 0 && m.height > 0 {
+			m.input.selecting = false
+			point := m.mousePoint(msg.Mouse())
+			if msg.Mod.Contains(tea.ModShift) && m.selection.anchored {
+				// Extending a selection must not activate controls under the pointer.
+				m.toolPress = toolPress{}
+				m.selection.focus = point
+				m.selection.dragging = true
+				return m, nil
+			}
 			buttonWidth := min(m.contentWidth(), ansi.StringWidth(returnButtonLabel))
 			buttonLeft := (m.width - buttonWidth) / 2
 			if m.returnButtonVisible(len(m.outputLayout())) && msg.Y == m.layout().inputStart-1 && msg.X >= buttonLeft && msg.X < buttonLeft+buttonWidth {
@@ -215,8 +224,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			target, sticky := m.stickyTarget(msg.X, msg.Y)
 			m.toolPress = toolPress{tool: m.toolAt(msg.X, msg.Y), x: msg.X, y: msg.Y, sticky: sticky, targetBlock: target}
-			point := m.mousePoint(msg.Mouse())
-			m.selection = textSelection{anchor: point, focus: point, dragging: true}
+			m.selection = textSelection{anchor: point, focus: point, anchored: true, dragging: true}
 		}
 	case tea.MouseMotionMsg:
 		if m.selection.dragging && (msg.X != m.toolPress.x || msg.Y != m.toolPress.y) {
@@ -254,13 +262,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.toolPress = toolPress{}
 		}
 	case tea.KeyPressMsg:
+		// Some terminals report the modifier press before the mouse event.
+		if msg.Code == tea.KeyLeftShift || msg.Code == tea.KeyRightShift {
+			return m, nil
+		}
 		// Screen coordinates become stale when editing or scrolling the input.
-		if msg.String() != "ctrl+c" && msg.String() != "enter" && msg.String() != "ctrl+d" {
+		key := keyBinding(msg)
+		if key != "ctrl+c" && key != "enter" && key != "ctrl+d" {
 			m.selection = textSelection{}
 		}
-		key := msg.String()
 		switch key {
 		case "esc":
+			if m.input.selecting {
+				m.input.selecting = false
+				return m, nil
+			}
 			if !m.completed && (m.create != nil || m.stream != nil) {
 				if m.runID == "" {
 					m.interruptState = interruptDeferred
@@ -280,9 +296,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Close()
 			return m, tea.Quit
 		case "ctrl+c":
+			if start, end := m.input.selection(); start < end {
+				return m, copyToClipboard(m.input.text[start:end])
+			}
 			if m.selection.active() {
 				return m, copyToClipboard(m.selectedText())
 			}
+		case "super+x":
+			if start, end := m.input.selection(); start < end {
+				text := m.input.text[start:end]
+				m.input.deleteSelection()
+				return m, copyToClipboard(text)
+			}
+		case "super+v":
+			return m, pasteFromClipboard
 		case "enter":
 			// A visible command menu owns Enter: selecting runs the command
 			// instead of submitting the slash draft as a task.
@@ -290,10 +317,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m.startNewConversation()
 			}
 			return m.submitTask()
-		case "ctrl+a", "ctrl+e", "ctrl+u", "ctrl+k", "up", "down":
-			m.input.navigate(key, m.wrappedInput())
+		case "super+a":
+			m.input.selectAll()
+		case "left", "right", "up", "down", "home", "end", "ctrl+a", "ctrl+e", "alt+left", "alt+right":
+			m.input.move(key, msg.Mod.Contains(tea.ModShift), m.wrappedInput())
+		case "ctrl+u", "ctrl+k":
+			m.input.killLine(key, m.wrappedInput())
+		case "backspace", "delete", "alt+backspace", "alt+delete":
+			m.input.delete(key)
+		case "ctrl+j":
+			// Only an explicit line break bypasses paste normalization.
+			m.input.insertDraft("\n")
 		default:
-			m.input.edit(key, msg.Text)
+			m.input.insert(msg.Text)
 		}
 	case tea.PasteMsg:
 		m.selection = textSelection{}
@@ -439,15 +475,13 @@ func (m Model) contentRows() []string {
 			if index > 0 {
 				prefix = strings.Repeat(" ", ansi.StringWidth(prefix))
 			}
-			text = prefix + m.input.text[r.start:r.end]
-			if m.input.text == "" {
-				text += "Ask Codex to do anything"
-			}
-			if m.readOnly {
+			switch {
+			case m.readOnly:
 				text = "Read only · Tab / Shift+Tab to switch agents"
-			}
-			if m.input.text != "" {
-				text = base.Background(lipgloss.Color(inputBackground)).Foreground(lipgloss.Color(foreground)).Render(text)
+			case m.input.text == "":
+				text = prefix + "Ask Codex to do anything"
+			default:
+				text = m.input.renderRow(prefix, r)
 			}
 		}
 		rows[inputStart+i] = row(text, true)

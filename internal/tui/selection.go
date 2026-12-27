@@ -11,11 +11,14 @@ import (
 
 type screenPoint struct{ x, y int }
 
+// Reverse keeps selections visible even when the terminal strips colors.
+var selectionStyle = lipgloss.NewStyle().Reverse(true).Foreground(lipgloss.Color("#A9D1F7")).Background(lipgloss.Color("#101820"))
+
 // textSelection stores inclusive terminal cells, independent of drag direction.
-// A click without movement clears the selection without selecting a character.
+// A click or a selection collapsed to its anchor still starts a later Shift+click.
 type textSelection struct {
-	anchor, focus screenPoint
-	dragging      bool
+	anchor, focus      screenPoint
+	anchored, dragging bool
 }
 
 func (s textSelection) active() bool { return s.anchor != s.focus }
@@ -73,13 +76,12 @@ func (m Model) highlight(content string) string {
 	if !m.selection.active() {
 		return content
 	}
-	style := lipgloss.NewStyle().Background(lipgloss.Color("#A9D1F7")).Foreground(lipgloss.Color("#101820"))
 	rows := strings.Split(content, "\n")
 	for y, line := range rows {
 		start, end := m.selection.span(line, y)
 		if end > start {
 			selected := ansi.Cut(ansi.Strip(line), start, end)
-			rows[y] = ansi.Cut(line, 0, start) + style.Render(selected) + ansi.Cut(line, end, m.width)
+			rows[y] = ansi.Cut(line, 0, start) + selectionStyle.Render(selected) + ansi.Cut(line, end, m.width)
 		}
 	}
 	return strings.Join(rows, "\n")
